@@ -1,0 +1,104 @@
+domain: rotation
+title: Rotation and expiry
+guide: guides/04-rotation-and-dynamic-secrets.md
+controls:
+  - id: SM-18
+    title: Automate rotation for every tier 1 secret that the issuer supports
+    severity: high
+    risk: >-
+      Manual rotation gets skipped. When the person who knows the steps leaves, the secret is frozen
+      because everyone is afraid of the outage.
+    requirement: >-
+      Database passwords, cloud keys, and SaaS tokens with an API for rotation rotate automatically:
+      Secrets Manager rotation Lambdas or managed rotation, Key Vault rotation with Event Grid, GCP
+      rotation schedules with a Pub/Sub triggered function, or Vault database static roles.
+    verify:
+      - >-
+        `aws secretsmanager list-secrets --query 'SecretList[?RotationEnabled!=`true`].Name'` lists only secrets with a manual runbook in the inventory.
+      - >-
+        `gcloud secrets describe payments-db-password --format='value(rotation.rotationPeriod,rotation.nextRotationTime)'` is set.
+      - >-
+        `vault read database/static-roles/payments-app` shows `rotation_period`.
+    references:
+      - https://docs.aws.amazon.com/secretsmanager/latest/userguide/rotating-secrets.html
+      - https://cloud.google.com/secret-manager/docs/secret-rotation
+      - https://developer.hashicorp.com/vault/docs/secrets/databases
+
+  - id: SM-19
+    title: Rotate with two valid credentials so rotation never causes an outage
+    severity: high
+    risk: >-
+      Single user rotation changes the password while running instances still hold the old one. The
+      outage that follows teaches the team to stop rotating.
+    requirement: >-
+      Rotation uses the alternating users strategy or a dual key model: create the new credential, update
+      the store, wait for consumers to pick it up, verify, then revoke the old one. Consumers re-read
+      the secret on authentication failure instead of caching it until restart.
+    verify:
+      - >-
+        `aws secretsmanager describe-secret --secret-id prod/payments/db --query VersionIdsToStages` shows
+        both `AWSCURRENT` and `AWSPREVIOUS` during the overlap window.
+      - Trigger a rotation in staging (`aws secretsmanager rotate-secret --secret-id staging/payments/db`) during a load test and confirm zero authentication errors.
+      - The rotation runbook for each manual secret has an explicit overlap step.
+    references:
+      - https://docs.aws.amazon.com/secretsmanager/latest/userguide/rotating-secrets_strategies.html
+      - templates/rotation-runbook.md
+
+  - id: SM-20
+    title: Set an expiry date on every secret, key, and token, and alert before it hits
+    severity: medium
+    risk: >-
+      Secrets with no expiry are permanent. Certificates and client secrets that do expire without
+      warning take production down on a Saturday.
+    requirement: >-
+      Key Vault secrets have `exp` set. Entra app client secrets are no longer than 180 days. GitHub
+      fine grained tokens and SaaS API keys have an expiry. A job alerts the owner 30 and 7 days
+      before expiry.
+    verify:
+      - >-
+        `az keyvault secret list --vault-name kv-example-prod --query "[?attributes.expires==null].name" -o tsv` returns nothing.
+      - >-
+        `az ad app list --all --query "[].{app:displayName, end:passwordCredentials[].endDateTime}" -o json`
+        shows no client secret ending more than 180 days after its start.
+      - The expiry alert fired in the last quarter for at least one test secret.
+    references:
+      - https://learn.microsoft.com/en-us/azure/key-vault/keys/how-to-configure-key-rotation
+      - https://learn.microsoft.com/en-us/azure/key-vault/general/event-grid-overview
+
+  - id: SM-21
+    title: Rotate shared and human known secrets when someone with access leaves the team
+    severity: medium
+    risk: >-
+      Former staff and contractors who saw a shared admin password or vendor API key keep that knowledge.
+      Offboarding disables SSO but not the secrets they read.
+    requirement: >-
+      The inventory records which secrets have been viewed by humans. Offboarding triggers rotation of
+      those secrets within 7 days. Shared human passwords are replaced with SSO wherever the vendor
+      supports it.
+    verify:
+      - Pick the last three leavers and confirm the secrets they had read were rotated, with dates.
+      - >-
+        Query the store audit log for reads by the leaver identity in the 90 days before they left and
+        compare with rotation dates.
+    references:
+      - https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html
+
+  - id: SM-22
+    title: Prove rotation works by rotating every tier 1 secret at least once per quarter
+    severity: medium
+    risk: >-
+      A rotation Lambda that has never run in production will fail the day you need it, usually during
+      a leak.
+    requirement: >-
+      Each tier 1 secret has been rotated within the last 90 days, by its automated path or runbook,
+      and the result is recorded in the inventory.
+    verify:
+      - >-
+        `aws secretsmanager list-secrets --query 'SecretList[].[Name,LastRotatedDate]' --output text` shows
+        no tier 1 secret older than 90 days.
+      - >-
+        `az keyvault secret show --vault-name kv-example-prod --name payments-api-key --query attributes.updated` is within 90 days.
+      - >-
+        `gcloud secrets versions list payments-db-password --limit=1 --format='value(createTime)'` is within 90 days.
+    references:
+      - https://docs.aws.amazon.com/secretsmanager/latest/userguide/rotate-secrets_turn-on-for-other.html

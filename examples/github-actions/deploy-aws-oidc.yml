@@ -1,0 +1,104 @@
+# Deploy to AWS from GitHub Actions with OIDC. No stored cloud keys.
+# Copy to .github/workflows/ in your repo.
+# Controls: SM-15, SM-16, SM-36, SM-37, SM-38, SM-39
+#
+# The IAM role trust policy must pin the subject exactly, for example:
+#   "Condition": {
+#     "StringEquals": {
+#       "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+#       "token.actions.githubusercontent.com:sub": "repo:Protector47/example-app:environment:production"
+#     }
+#   }
+# Do not use StringLike with "repo:Protector47/*".
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Nothing by default. Each job asks for what it needs.
+permissions: {}
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    # Environment with required reviewers and a main only branch policy.
+    # The OIDC sub claim includes it, so the trust policy can pin to it.
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Get short lived AWS credentials
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: arn:aws:iam::111122223333:role/gha-deploy-prod
+          role-session-name: gha-${{ github.run_id }}
+          aws-region: eu-west-1
+          # One hour matches the role MaxSessionDuration (SM-16).
+          role-duration-seconds: 3600
+
+      - name: Read a deploy time secret and mask it
+        id: secret
+        run: |
+          # Fetch at run time instead of storing a copy in GitHub secrets.
+          value=$(aws secretsmanager get-secret-value \
+            --secret-id prod/example-app/sentry-dsn \
+            --query SecretString --output text)
+          echo "::add-mask::${value}"
+          # Write to a file with tight permissions. Never echo it or pass it as a flag.
+          umask 077
+          printf '%s' "$value" > "$RUNNER_TEMP/sentry-dsn"
+
+      - name: Deploy
+        run: |
+          aws ecs update-service --cluster example-prod --service example-app \
+            --force-new-deployment --output none
+
+      - name: Clean up
+        if: always()
+        run: rm -f "$RUNNER_TEMP/sentry-dsn"
+
+  # Same pattern for GCP and Azure. Off unless the repo variable is set.
+  deploy-gcp:
+    if: vars.DEPLOY_GCP == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: projects/123456789012/locations/global/workloadIdentityPools/ci/providers/github
+          service_account: deploy@example-prod.iam.gserviceaccount.com
+
+  deploy-azure:
+    if: vars.DEPLOY_AZURE == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          # IDs are not secrets. No client secret is configured anywhere.
+          client-id: 00000000-0000-0000-0000-000000000000
+          tenant-id: 00000000-0000-0000-0000-000000000000
+          subscription-id: 00000000-0000-0000-0000-000000000000

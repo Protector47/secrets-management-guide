@@ -1,0 +1,92 @@
+domain: inventory
+title: Inventory and ownership
+guide: guides/01-inventory-and-ownership.md
+controls:
+  - id: SM-01
+    title: Keep one inventory of every secret with owner, system, store, and rotation method
+    severity: high
+    risk: >-
+      Secrets nobody tracks never get rotated and never get revoked. During a leak the first hour goes
+      to finding out what the credential was, who issued it, and what breaks if it is revoked.
+    requirement: >-
+      Every secret that grants access to production or customer data has an inventory entry with: name,
+      store path or ARN, owning team, consuming services, upstream issuer (database, SaaS vendor, cloud),
+      rotation method (automatic, scripted, manual), rotation interval, last rotated date, and blast
+      radius notes. The inventory is generated from the stores where possible and reviewed quarterly.
+    verify:
+      - >-
+        Export the stores and diff against the inventory:
+        `aws secretsmanager list-secrets --query 'SecretList[].Name' --output text`,
+        `az keyvault secret list --vault-name kv-example-prod --query '[].name' -o tsv`,
+        `gcloud secrets list --format='value(name)'`,
+        `vault kv list -format=json secret/` (repeat per mount).
+      - Every name returned has a row in the inventory and every inventory row resolves to a real secret.
+      - Pick five rows at random and confirm the named owner knows how to rotate that secret.
+    references:
+      - https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html
+      - templates/secret-inventory.csv
+
+  - id: SM-02
+    title: Tag every secret in the store with owner, environment, and data classification
+    severity: medium
+    risk: >-
+      Without metadata on the secret itself, access reviews and incident triage depend on a spreadsheet
+      that drifts. Untagged secrets are where orphaned credentials hide.
+    requirement: >-
+      Secrets carry tags or labels `owner`, `env`, `system`, and `rotation`. Creation without the
+      required tags is blocked by policy where the platform supports it (AWS tag policies or SCP
+      conditions, Azure Policy, GCP organization policy or IaC checks, Vault custom metadata via IaC).
+    verify:
+      - >-
+        `aws secretsmanager list-secrets --query "SecretList[?!(Tags[?Key=='owner'])].Name"` returns nothing.
+      - >-
+        `az keyvault secret list --vault-name kv-example-prod --query "[?tags.owner==null].name" -o tsv` returns nothing.
+      - >-
+        `gcloud secrets list --filter='-labels.owner:*' --format='value(name)'` returns nothing.
+      - >-
+        `vault kv metadata get -format=json secret/app/payments | jq '.data.custom_metadata'` shows owner and env.
+    references:
+      - https://docs.aws.amazon.com/secretsmanager/latest/userguide/best-practices.html
+      - https://cloud.google.com/secret-manager/docs/best-practices
+
+  - id: SM-03
+    title: Classify secrets by blast radius and set rotation and access rules per tier
+    severity: medium
+    risk: >-
+      Treating a payment processor API key the same as a staging webhook token means either the
+      critical one is under protected or the team drowns in process for low value secrets.
+    requirement: >-
+      Use three tiers. Tier 1 grants access to production customer data, money movement, signing keys,
+      or identity providers. Tier 2 grants production access without direct customer data. Tier 3 is
+      non production. Tier 1 secrets need automatic rotation or a 90 day maximum, two person change
+      approval, and alerting on every read by a human.
+    verify:
+      - The inventory has a tier column with no blank values.
+      - Every tier 1 row has rotation interval 90 days or less and a named second approver.
+      - Every tier 1 secret appears in the human read alert defined for SM-46.
+    references:
+      - https://csrc.nist.gov/pubs/sp/800/57/pt1/r5/final
+      - templates/secret-inventory.csv
+
+  - id: SM-04
+    title: Remove orphaned secrets and credentials unused for 90 days
+    severity: high
+    risk: >-
+      Old keys for decommissioned services stay valid for years. They show up in backups, old laptops,
+      and forgotten repos, and nobody notices when they are used.
+    requirement: >-
+      A scheduled job reports secrets and cloud credentials with no read or use in 90 days. The owner
+      confirms or the secret is disabled, then deleted after a 30 day grace period.
+    verify:
+      - >-
+        `aws secretsmanager list-secrets --query 'SecretList[].[Name,LastAccessedDate]' --output text`
+        shows no entry older than 90 days without an open ticket.
+      - >-
+        `aws iam generate-credential-report && aws iam get-credential-report --query Content --output text | base64 -d`
+        shows no active access key with `access_key_1_last_used_date` older than 90 days.
+      - >-
+        `gcloud recommender insights list --insight-type=google.iam.serviceAccount.Insight --location=global --project=example-prod`
+        lists no unused service account keys that are still enabled.
+    references:
+      - https://docs.aws.amazon.com/IAM/latest/UserGuide/id_credentials_getting-report.html
+      - https://cloud.google.com/policy-intelligence/docs/service-account-insights

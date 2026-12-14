@@ -1,0 +1,85 @@
+domain: cicd
+title: CI/CD secrets
+guide: guides/08-cicd-and-workstations.md
+controls:
+  - id: SM-36
+    title: Use OIDC federation from CI to cloud and Vault instead of stored cloud credentials
+    severity: critical
+    risk: >-
+      Cloud keys stored as CI secrets are readable by any workflow that can run in the repo, including
+      ones changed in a pull request branch. CI platforms themselves get breached.
+    requirement: >-
+      GitHub Actions, GitLab CI, and other runners request an OIDC token and exchange it for short lived
+      cloud or Vault credentials. Trust is pinned to repo, branch or environment (SM-15). No
+      `AWS_SECRET_ACCESS_KEY`, `AZURE_CLIENT_SECRET`, or GCP JSON key is stored in CI.
+    verify:
+      - >-
+        `gh secret list --repo Protector47/example-app` and `gh secret list --env production --repo Protector47/example-app`
+        show no cloud key names.
+      - >-
+        `git grep -nE 'aws-secret-access-key|AWS_SECRET_ACCESS_KEY|credentials_json|AZURE_CLIENT_SECRET' .github/` returns nothing.
+      - >-
+        Workflows that deploy have `permissions: id-token: write` scoped to the deploy job only.
+    references:
+      - https://docs.github.com/en/actions/concepts/security/openid-connect
+      - https://developer.hashicorp.com/vault/docs/auth/jwt
+      - examples/github-actions/deploy-aws-oidc.yml
+
+  - id: SM-37
+    title: Scope CI secrets to protected environments with required reviewers and branch rules
+    severity: high
+    risk: >-
+      Repository level secrets are exposed to every workflow on every branch. A contributor who can push a
+      branch can exfiltrate them with one `curl` step.
+    requirement: >-
+      Production secrets and OIDC trust live on a `production` environment that allows only the default
+      branch or release tags and requires a reviewer. Workflows triggered by `pull_request_target` or
+      `workflow_run` never check out untrusted code in a job that has secrets.
+    verify:
+      - >-
+        `gh api repos/Protector47/example-app/environments/production --jq '{rules: .protection_rules, branches: .deployment_branch_policy}'`
+        shows a required reviewer rule and a branch policy.
+      - >-
+        `git grep -n 'pull_request_target' .github/workflows/` and review each match for checkout of the PR head.
+    references:
+      - https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments
+      - https://securitylab.github.com/resources/github-actions-preventing-pwn-requests/
+
+  - id: SM-38
+    title: Pin third party actions and build steps to full commit SHAs in jobs that touch secrets
+    severity: high
+    risk: >-
+      A tag like `@v4` can be moved by whoever controls the action repo. A compromised action running in a
+      job with secrets or an OIDC token gets them.
+    requirement: >-
+      Every `uses:` reference is a 40 character commit SHA with the version in a comment. Dependabot or
+      Renovate updates the pins. Jobs set `permissions` explicitly with the minimum scopes.
+    verify:
+      - >-
+        `grep -rhoE 'uses: [^ ]+' .github/workflows | grep -vE '@[0-9a-f]{40}$' | grep -v 'uses: \./'` returns nothing.
+      - >-
+        `grep -L '^permissions:' .github/workflows/*.yml` returns nothing.
+    references:
+      - https://docs.github.com/en/actions/reference/security/secure-use
+      - examples/github-actions/deploy-aws-oidc.yml
+
+  - id: SM-39
+    title: Keep secrets out of build logs, artifacts, caches, and image layers
+    severity: high
+    risk: >-
+      Build logs are retained for months and readable by everyone with repo read. Debug flags, `set -x`,
+      `env` dumps, and test reports print secrets. Docker `ARG` values are stored in image history.
+    requirement: >-
+      Builds use BuildKit secret mounts (`RUN --mount=type=secret`) for private registries and package
+      tokens. Shell steps do not use `set -x` around secret handling. Values fetched at runtime are
+      masked with `::add-mask::`. Artifacts and caches are scanned before upload.
+    verify:
+      - >-
+        `git grep -nE '^\s*ARG .*(TOKEN|PASSWORD|SECRET|KEY)' -- '**/Dockerfile*'` returns nothing.
+      - >-
+        Download the last 20 workflow logs with `gh run view RUN_ID --log` and scan them with `gitleaks dir --redact`.
+      - >-
+        `git grep -n 'set -x' .github/workflows/` reviewed for steps that handle secrets.
+    references:
+      - https://docs.docker.com/build/building/secrets/
+      - https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands

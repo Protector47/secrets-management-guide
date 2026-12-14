@@ -1,0 +1,68 @@
+domain: monitoring
+title: Monitoring and audit
+guide: guides/10-monitoring-incident-response-break-glass.md
+controls:
+  - id: SM-46
+    title: Log every secret read and admin action, ship it centrally, and alert on human reads of tier 1 secrets
+    severity: high
+    risk: >-
+      Without access logs you cannot tell whether a leaked credential was used, or which secrets an
+      attacker read after getting in.
+    requirement: >-
+      Vault audit devices (at least two, one shipping off host), CloudTrail data and management events for
+      Secrets Manager and KMS, Key Vault `AuditEvent` diagnostic logs, and GCP Data Access audit logs for
+      Secret Manager are on and sent to the SIEM with 1 year retention. An alert fires when a human
+      identity reads a tier 1 secret.
+    verify:
+      - >-
+        `vault audit list -detailed` shows two devices.
+      - >-
+        `az monitor diagnostic-settings list --resource VAULT_ID --query '[].logs[?category==`AuditEvent`].enabled'` is true.
+      - >-
+        `gcloud projects get-iam-policy example-prod --format=json | jq '.auditConfigs[] | select(.service=="secretmanager.googleapis.com")'`
+        shows `DATA_READ` enabled.
+      - >-
+        Athena over CloudTrail: `SELECT eventtime, useridentity.arn, requestparameters FROM cloudtrail_logs WHERE eventname = 'GetSecretValue' AND useridentity.arn LIKE '%AWSReservedSSO%'`
+        returns only rows that match tickets.
+    references:
+      - https://developer.hashicorp.com/vault/docs/audit
+      - https://docs.aws.amazon.com/secretsmanager/latest/userguide/monitoring-cloudtrail.html
+      - https://learn.microsoft.com/en-us/azure/key-vault/general/logging
+      - https://cloud.google.com/secret-manager/docs/audit-logging
+
+  - id: SM-47
+    title: Alert on secret store configuration changes, policy changes, and mass reads
+    severity: high
+    risk: >-
+      Attackers who get admin rights change policies to grant themselves read, disable audit, or delete
+      secrets. Mass `ListSecrets` followed by many `GetSecretValue` calls from one identity is a dump.
+    requirement: >-
+      Alerts exist for: Vault audit device disabled, policy or auth method changed, root token generated;
+      `PutResourcePolicy`, `DeleteSecret`, `ScheduleKeyDeletion`, `DisableKey` on AWS; Key Vault access
+      policy or RBAC change and purge; GCP `SetIamPolicy` on secrets and keys; any identity reading more
+      than N distinct secrets in 10 minutes.
+    verify:
+      - Each alert has fired in a staging test in the last quarter, with the test recorded.
+      - >-
+        `aws events list-rules --query 'Rules[].Name'` or the SIEM rule list contains the rules above.
+    references:
+      - https://developer.hashicorp.com/vault/docs/audit
+      - https://docs.aws.amazon.com/kms/latest/developerguide/logging-using-cloudtrail.html
+
+  - id: SM-48
+    title: Review secret store access and policies quarterly
+    severity: medium
+    risk: >-
+      Access only grows. Temporary grants for migrations and incidents stay forever unless someone
+      looks.
+    requirement: >-
+      Quarterly the owner of each store exports policies and role bindings, removes access not used in 90
+      days, and signs off. Results are stored as audit evidence.
+    verify:
+      - >-
+        Evidence exists for the last quarter: exports of `vault policy list`, Key Vault role assignments,
+        secret level IAM bindings, and Secrets Manager resource policies, with reviewer and date.
+      - >-
+        IAM last accessed data: `aws iam generate-service-last-accessed-details --arn ROLE_ARN` used to drop unused `secretsmanager` actions.
+    references:
+      - https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_last-accessed.html

@@ -1,0 +1,71 @@
+domain: scanning
+title: Pre-commit and scanning of your own repos
+guide: guides/09-repo-scanning-and-prevention.md
+controls:
+  - id: SM-43
+    title: Block secrets before commit with a gitleaks pre-commit hook in every repo you own
+    severity: high
+    risk: >-
+      Once a secret is pushed it is in every clone, fork, and CI cache. Catching it on the developer
+      machine is the only point where no rotation is needed.
+    requirement: >-
+      Every repo has `.pre-commit-config.yaml` with the gitleaks hook pinned to a commit SHA, and a
+      `.gitleaks.toml` that extends the default rules and adds rules for internal token formats.
+      Onboarding installs the hook (`pre-commit install`).
+    verify:
+      - >-
+        `test -f .pre-commit-config.yaml && grep -q gitleaks .pre-commit-config.yaml` in every repo
+        (loop over `gh repo list Protector47 --json name -q '.[].name'`).
+      - >-
+        `pre-commit run gitleaks --all-files` passes on a clean checkout.
+      - >-
+        Commit a test file with a fake token matching your internal rule and confirm the commit is blocked.
+    references:
+      - https://github.com/gitleaks/gitleaks
+      - https://pre-commit.com/
+      - examples/pre-commit/.pre-commit-config.yaml
+      - examples/gitleaks/.gitleaks.toml
+
+  - id: SM-44
+    title: Enable push protection and run a full history scan in CI on your own repos
+    severity: high
+    risk: >-
+      Pre-commit hooks are optional on the client and get skipped with `--no-verify`. The server side check
+      is the one that cannot be bypassed silently.
+    requirement: >-
+      GitHub secret scanning and push protection are on for every repo in the org (or the GitLab and
+      Bitbucket equivalent). CI runs gitleaks or trufflehog on each pull request diff and weekly on full
+      history. Push protection bypasses require a reason and are reviewed weekly.
+    verify:
+      - >-
+        `gh api repos/Protector47/example-app --jq '.security_and_analysis | {scanning: .secret_scanning.status, push: .secret_scanning_push_protection.status}'`
+        shows both `enabled`.
+      - >-
+        `gh api repos/Protector47/example-app/secret-scanning/alerts --jq '.[] | select(.push_protection_bypassed) | .number'`
+        lists bypasses, each with a reviewed reason.
+      - The weekly full history scan job ran in the last 7 days with zero unresolved findings.
+    references:
+      - https://docs.github.com/en/code-security/secret-scanning/introduction/about-push-protection
+      - https://github.com/trufflesecurity/trufflehog
+      - examples/github-actions/secret-scan.yml
+
+  - id: SM-45
+    title: Keep scanner allowlists narrow, reviewed, and tied to fingerprints
+    severity: medium
+    risk: >-
+      A broad allowlist such as `paths = ['''.*test.*''']` hides real secrets in test fixtures, which are
+      often real staging credentials.
+    requirement: >-
+      Allowlists use specific paths and gitleaks fingerprints in `.gitleaksignore`, never regex that
+      matches whole directories of source. Each ignore line has an owner and reason in the PR that added
+      it. Allowlist changes need security review through CODEOWNERS.
+    verify:
+      - >-
+        `grep -nE "paths|regexes" .gitleaks.toml` reviewed; no pattern matches more than a fixture directory.
+      - >-
+        `grep -c . .gitleaksignore` is tracked over time and each entry is a full fingerprint (`commit:file:rule:line`).
+      - >-
+        `.github/CODEOWNERS` contains `.gitleaks.toml` and `.gitleaksignore` owned by the security team.
+    references:
+      - https://github.com/gitleaks/gitleaks#gitleaksignore
+      - examples/gitleaks/.gitleaks.toml

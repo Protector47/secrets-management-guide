@@ -1,0 +1,27 @@
+# SOPS creation rules for a GitOps repo. Copy to the repo root as .sops.yaml.
+# Controls: SM-12, SM-27
+#
+# Rules are matched top to bottom; the first match wins.
+# Only the data and stringData values of Kubernetes Secrets are encrypted, so
+# reviewers can still see which keys changed.
+#
+# There is no catch all rule. A file under a secrets path that matches no rule
+# fails to encrypt, which is the point. Add a rule for a new environment.
+creation_rules:
+  # Production: cloud KMS only. Developers cannot decrypt. The deploy identity
+  # (Flux or Argo CD controller) and the break glass role can.
+  - path_regex: ^deploy/prod/secrets/.*\.enc\.ya?ml$
+    encrypted_regex: ^(data|stringData)$
+    kms: arn:aws:kms:eu-west-1:111122223333:alias/sops-prod
+
+  # Staging: a separate KMS key plus the team age key for local edits.
+  - path_regex: ^deploy/staging/secrets/.*\.enc\.ya?ml$
+    encrypted_regex: ^(data|stringData)$
+    kms: arn:aws:kms:eu-west-1:444455556666:alias/sops-staging
+    # Replace with your team age recipient (age-keygen -y key.txt).
+    age: age1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq
+
+  # GCP example: Cloud KMS key per environment.
+  - path_regex: ^deploy/gcp-prod/secrets/.*\.enc\.ya?ml$
+    encrypted_regex: ^(data|stringData)$
+    gcp_kms: projects/example-prod/locations/europe-west1/keyRings/sops/cryptoKeys/prod

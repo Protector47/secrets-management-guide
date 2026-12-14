@@ -1,0 +1,62 @@
+domain: incident-response
+title: Leaked secret incident response
+guide: guides/10-monitoring-incident-response-break-glass.md
+controls:
+  - id: SM-49
+    title: Revoke and rotate a leaked secret first, clean up history second
+    severity: critical
+    risk: >-
+      Teams spend the first hours rewriting Git history while the credential stays valid. Public leaks on
+      GitHub are found by automated scrapers within minutes.
+    requirement: >-
+      The leaked secret runbook starts with revoke or rotate at the issuer, then verify the old value is
+      rejected, then investigate use, then clean history. The runbook names who can revoke each tier 1
+      secret, with an on call path outside business hours.
+    verify:
+      - The runbook in templates/leaked-secret-runbook.md is adopted with names and contacts filled in.
+      - >-
+        Tabletop: time from report to revoked for a staging secret is under 30 minutes, recorded.
+      - >-
+        After rotation, the old credential fails: for example `AWS_ACCESS_KEY_ID=OLD aws sts get-caller-identity` returns `InvalidClientTokenId`.
+    references:
+      - templates/leaked-secret-runbook.md
+      - https://docs.github.com/en/code-security/secret-scanning/working-with-secret-scanning-and-push-protection/remediating-a-leaked-secret
+
+  - id: SM-50
+    title: Investigate use of a leaked credential across its full validity window
+    severity: high
+    risk: >-
+      Rotation stops future use but does not tell you what already happened. Attackers who used the key
+      may have created new keys, users, or persistence.
+    requirement: >-
+      For each leak, pull issuer logs for the credential from the time it was created (not just the leak
+      time) to revocation. Look for use from unknown IPs or ASNs, new credentials created by it, and data
+      access. Check for persistence (new IAM users, access keys, OAuth apps, SSH keys, deploy keys).
+    verify:
+      - >-
+        AWS: `aws cloudtrail lookup-events --lookup-attributes AttributeKey=AccessKeyId,AttributeValue=AKIA_EXAMPLE --start-time CREATED --end-time REVOKED`
+        output attached to the incident.
+      - >-
+        GitHub token: `gh api orgs/Protector47/audit-log -X GET -f phrase='hashed_token:HASH'` (Enterprise) or the PAT activity, attached.
+      - The incident record lists persistence checks performed and their result.
+    references:
+      - https://docs.aws.amazon.com/awscloudtrail/latest/userguide/view-cloudtrail-events-cli.html
+      - https://repost.aws/knowledge-center/potential-account-compromise
+
+  - id: SM-51
+    title: Remove leaked secrets from Git history and caches only after rotation, and record the fingerprint
+    severity: medium
+    risk: >-
+      History rewrites break every clone and still leave the secret in forks, pull request refs, and CI
+      caches. Done before rotation, they create a false sense of closure.
+    requirement: >-
+      After rotation, remove the value with `git filter-repo` when the repo is private and the value is
+      sensitive beyond rotation (for example personal data). Contact GitHub Support to purge cached views
+      and PR refs if needed. Add the old fingerprint to `.gitleaksignore` only with the incident number.
+    verify:
+      - >-
+        `git log --all -S 'OLD_VALUE_PREFIX' --oneline` in a fresh clone returns nothing after cleanup.
+      - The incident record links the rotation evidence before the history rewrite.
+    references:
+      - https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/removing-sensitive-data-from-a-repository
+      - https://github.com/newren/git-filter-repo

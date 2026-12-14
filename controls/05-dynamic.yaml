@@ -1,0 +1,69 @@
+domain: dynamic
+title: Dynamic secrets
+guide: guides/04-rotation-and-dynamic-secrets.md
+controls:
+  - id: SM-23
+    title: Issue database credentials on demand with Vault dynamic roles or cloud IAM database auth
+    severity: high
+    risk: >-
+      A single shared database password used by every replica and every engineer cannot be attributed,
+      cannot be revoked for one consumer, and is usually years old.
+    requirement: >-
+      Services get per instance database credentials from Vault database dynamic roles with a TTL of
+      hours, or use IAM database authentication (RDS IAM auth, Cloud SQL IAM auth, Entra auth for Azure
+      SQL and PostgreSQL). The static admin account is used only by the rotation process and break glass.
+    verify:
+      - >-
+        `vault read database/roles/payments-readwrite` shows `default_ttl` and `max_ttl` within policy.
+      - >-
+        On PostgreSQL: `SELECT usename, valuntil FROM pg_user WHERE usename LIKE 'v-%';` shows Vault users with
+        an expiry, and no long lived app user with a password.
+      - >-
+        `aws rds describe-db-instances --query 'DBInstances[].[DBInstanceIdentifier,IAMDatabaseAuthenticationEnabled]'`
+        shows true where IAM auth is the chosen pattern.
+    references:
+      - https://developer.hashicorp.com/vault/docs/secrets/databases
+      - https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/UsingWithRDS.IAMDBAuth.html
+      - https://cloud.google.com/sql/docs/postgres/iam-authentication
+
+  - id: SM-24
+    title: Replace static SSH keys and cloud keys for humans with short lived certificates and federated sessions
+    severity: high
+    risk: >-
+      `authorized_keys` files collect keys from people who left years ago. Long lived cloud keys in
+      `~/.aws/credentials` are what laptop malware looks for first.
+    requirement: >-
+      SSH access uses a CA (Vault SSH secrets engine, cloud native session managers, or an access proxy)
+      that signs certificates valid for hours. Humans use SSO for cloud CLIs (`aws sso login`, `az login`,
+      `gcloud auth login`) and never create personal access keys.
+    verify:
+      - >-
+        `vault read ssh-client-signer/roles/ops` shows `ttl` of 8h or less.
+      - >-
+        On a sample host: `sshd -T | grep -i trustedusercakeys` is set and `find /home -name authorized_keys -size +0`
+        returns only service accounts with an exception.
+      - >-
+        `aws iam get-credential-report` content shows no human user with an active access key.
+    references:
+      - https://developer.hashicorp.com/vault/docs/secrets/ssh/signed-ssh-certificates
+      - https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-sso.html
+
+  - id: SM-25
+    title: Revoke dynamic leases when the consumer is decommissioned and on incident
+    severity: medium
+    risk: >-
+      Dynamic secrets help only if leases are actually revoked. Leases that pile up mean thousands of
+      valid database users nobody can account for.
+    requirement: >-
+      Deployments revoke their leases on shutdown or rely on short TTLs. The incident runbook includes
+      prefix revocation (`vault lease revoke -prefix`) per role. Lease counts per mount are monitored.
+    verify:
+      - >-
+        `vault list sys/leases/lookup/database/creds/payments-readwrite | wc -l` is in line with the number of running instances.
+      - >-
+        The metric `vault.expire.num_leases` has an alert threshold.
+      - >-
+        `vault lease revoke -prefix database/creds/payments-readwrite` has been exercised in staging in the last quarter.
+    references:
+      - https://developer.hashicorp.com/vault/docs/concepts/lease
+      - https://developer.hashicorp.com/vault/docs/internals/telemetry/metrics/core-system

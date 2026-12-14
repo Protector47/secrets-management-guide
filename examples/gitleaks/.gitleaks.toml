@@ -1,0 +1,51 @@
+# Gitleaks config for repos you own. Copy to the repo root as .gitleaks.toml.
+# Controls: SM-43, SM-45
+#
+# Starts from the built in rule set and adds rules for internal token formats
+# that the defaults do not know about. Replace the "exa_" prefix with yours.
+# Gitleaks uses Go RE2 syntax: no lookahead or backreferences.
+
+title = "example-org gitleaks config"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "example-internal-api-token"
+description = "Internal API token issued by the platform team (exa_live_ or exa_test_ prefix)"
+regex = '''\bexa_(?:live|test)_[A-Za-z0-9]{32}\b'''
+keywords = ["exa_live_", "exa_test_"]
+tags = ["internal", "api-token"]
+
+[[rules]]
+id = "example-webhook-signing-secret"
+description = "HMAC signing secret for inbound webhooks (whsec_ prefix, 40 to 64 chars)"
+regex = '''\bwhsec_[A-Za-z0-9+/]{40,64}\b'''
+keywords = ["whsec_"]
+tags = ["internal", "webhook"]
+
+[[rules]]
+id = "example-db-url-with-password"
+description = "Database connection URL with an inline password"
+regex = '''(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://[^:\s/]+:([^@\s]{8,})@[^\s'"]+'''
+secretGroup = 1
+keywords = ["postgres://", "postgresql://", "mysql://", "mongodb://", "mongodb+srv://", "redis://"]
+tags = ["database"]
+
+# Keep allowlists narrow (SM-45). Prefer .gitleaksignore fingerprints for single
+# findings. Each entry below needs an owner and a reason in the PR that adds it.
+[[allowlists]]
+description = "Placeholder values used in docs and examples"
+regexTarget = "match"
+regexes = [
+  '''exa_(?:live|test)_0{32}''',
+  '''://[^:\s/]+:(changeme|example|placeholder)@''',
+]
+
+[[allowlists]]
+description = "Generated lock files contain integrity hashes, not secrets"
+paths = [
+  '''(^|/)package-lock\.json$''',
+  '''(^|/)poetry\.lock$''',
+  '''(^|/)go\.sum$''',
+]

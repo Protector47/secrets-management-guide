@@ -1,0 +1,56 @@
+domain: workstations
+title: Developer workstations
+guide: guides/08-cicd-and-workstations.md
+controls:
+  - id: SM-40
+    title: No long lived production credentials on developer laptops
+    severity: high
+    risk: >-
+      Infostealer malware targets `~/.aws/credentials`, `~/.config/gcloud`, `~/.kube/config`, `.env`
+      files, browser sessions, and shell history. A single infected laptop with production keys is a
+      production breach.
+    requirement: >-
+      Cloud CLIs use SSO with session lengths of 12 hours or less. kubeconfigs use exec plugins that
+      fetch short lived tokens, not embedded client certificates or static tokens. No production
+      database passwords live in local config.
+    verify:
+      - >-
+        On a sample of laptops (via MDM script): `test ! -s ~/.aws/credentials`, `ls ~/.config/gcloud/legacy_credentials 2>/dev/null` is empty,
+        `grep -E 'client-key-data|token:' ~/.kube/config` returns nothing.
+      - >-
+        `aws configure list-profiles` profiles all use `sso_session` in `~/.aws/config`.
+    references:
+      - https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-sso.html
+      - https://cloud.google.com/sdk/gcloud/reference/auth/application-default/login
+
+  - id: SM-41
+    title: Load local development secrets from a password manager or the store at run time, not from plaintext files
+    severity: medium
+    risk: >-
+      `.env` files get committed, synced to personal cloud drives, attached to tickets, and pasted into AI
+      assistants and chat tools.
+    requirement: >-
+      Developers use a CLI integration that injects secrets into the process at run time
+      (`op run --env-file`, `vault kv get` wrappers, `aws-vault exec`, `sops exec-env`). Local dev uses
+      separate non production credentials. `.env` holds only references.
+    verify:
+      - The team README for each service documents the run time injection command.
+      - >-
+        `git log --all --diff-filter=A --name-only --format= | grep -E '(^|/)\.env$'` in your own repos returns nothing.
+    references:
+      - https://developer.1password.com/docs/cli/secrets-environment-variables/
+      - https://github.com/99designs/aws-vault
+
+  - id: SM-42
+    title: Require full disk encryption, screen lock, and EDR on machines that access secret stores
+    severity: medium
+    risk: >-
+      A stolen unencrypted laptop gives its finder every cached token and SSH key on it.
+    requirement: >-
+      Access to production SSO apps, Vault, and cloud consoles is gated by device posture through
+      conditional access or an access proxy. Non compliant devices are blocked, not warned.
+    verify:
+      - MDM compliance report shows 100 percent disk encryption for engineering devices.
+      - A test sign in from an unmanaged device to Vault or the cloud console is blocked.
+    references:
+      - https://learn.microsoft.com/en-us/entra/identity/conditional-access/concept-conditional-access-grant

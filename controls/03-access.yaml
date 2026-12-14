@@ -1,0 +1,126 @@
+domain: access
+title: Access and workload identity
+guide: guides/03-workload-identity-and-access.md
+controls:
+  - id: SM-13
+    title: Use workload identity instead of static cloud keys for every workload that runs on a cloud platform
+    severity: critical
+    risk: >-
+      Static access keys and service account JSON keys are the most common credential we find leaked.
+      They do not expire, they work from anywhere, and they are copied into places nobody tracks.
+    requirement: >-
+      Workloads authenticate with platform identity: IAM roles for EC2, ECS task roles, EKS Pod Identity or
+      IRSA, Azure managed identity or AKS workload identity, GKE Workload Identity Federation, Cloud Run
+      service identity. Creation of GCP service account keys is blocked by the
+      `iam.disableServiceAccountKeyCreation` org policy. AWS IAM users with access keys exist only with a
+      documented exception (templates/exception-request.md).
+    verify:
+      - >-
+        `aws iam list-users --query 'Users[].UserName' --output text | xargs -n1 aws iam list-access-keys --user-name`
+        shows no active keys outside the exception list.
+      - >-
+        `gcloud resource-manager org-policies describe iam.disableServiceAccountKeyCreation --organization ORG_ID`
+        shows `enforce: true`.
+      - >-
+        `gcloud iam service-accounts keys list --iam-account app@example-prod.iam.gserviceaccount.com --managed-by=user`
+        returns nothing.
+      - >-
+        `az ad sp list --all --query "[?passwordCredentials || keyCredentials].displayName" -o tsv` lists only
+        approved service principals.
+    references:
+      - https://docs.aws.amazon.com/eks/latest/userguide/pod-identities.html
+      - https://cloud.google.com/iam/docs/workload-identity-federation
+      - https://learn.microsoft.com/en-us/entra/workload-id/workload-identity-federation
+
+  - id: SM-14
+    title: Scope secret read access to one workload identity per secret path, with no wildcards in production
+    severity: high
+    risk: >-
+      Wildcard policies such as `secret/data/*` or `arn:aws:secretsmanager:*:*:secret:*` turn one compromised
+      pod into a read of every secret. Most lateral movement in cloud incidents goes through this.
+    requirement: >-
+      Each workload identity can read only its own path or secrets. Vault policies use the identity
+      templated path `secret/data/{{identity.entity.aliases.MOUNT_ACCESSOR.metadata.service_account_namespace}}/*`
+      or explicit paths. Cloud IAM policies name the secret ARNs or IDs. Write and delete are separate
+      from read and belong to the rotation identity only.
+    verify:
+      - >-
+        `vault policy list | xargs -n1 vault policy read | grep -nE 'path "[^"]*\*"'` and review each match; no
+        production policy grants `read` on a top level wildcard.
+      - >-
+        Simulate access: `aws iam simulate-principal-policy --policy-source-arn ROLE_ARN --action-names secretsmanager:GetSecretValue --resource-arns OTHER_TEAM_SECRET_ARN`
+        returns `implicitDeny` or `explicitDeny`.
+      - >-
+        `vault token capabilities -accessor ACCESSOR secret/data/other-team/db` returns `deny`.
+    references:
+      - https://developer.hashicorp.com/vault/docs/concepts/policies
+      - https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_testing-policies.html
+      - examples/vault/payments-app.hcl
+
+  - id: SM-15
+    title: Bind Vault and cloud trust to specific workload attributes, not just the issuer
+    severity: critical
+    risk: >-
+      An OIDC or Kubernetes auth role that trusts the issuer without checking the subject lets any
+      workload in the cluster or any repo on the platform assume it.
+    requirement: >-
+      Vault Kubernetes auth roles set `bound_service_account_names` and `bound_service_account_namespaces`
+      to explicit values. JWT and OIDC roles set `bound_subject` or `bound_claims` with exact repo, branch,
+      or environment. Cloud federation trust policies check `sub` with exact match, not `StringLike` on
+      `repo:org/*`.
+    verify:
+      - >-
+        `vault read auth/kubernetes/role/payments` shows explicit names and namespaces, no `*`.
+      - >-
+        `aws iam get-role --role-name gha-deploy-prod --query Role.AssumeRolePolicyDocument` shows a
+        `StringEquals` condition on `token.actions.githubusercontent.com:sub` and `:aud`.
+      - >-
+        `gcloud iam workload-identity-pools providers describe github --workload-identity-pool=ci --location=global --project=example-prod --format='value(attributeCondition)'`
+        returns a condition that pins the repository and ref.
+    references:
+      - https://developer.hashicorp.com/vault/docs/auth/kubernetes
+      - https://developer.hashicorp.com/vault/docs/auth/jwt
+      - https://docs.github.com/en/actions/concepts/security/openid-connect
+
+  - id: SM-16
+    title: Issue short lived tokens with TTLs measured in minutes or hours, and cap max TTL
+    severity: high
+    risk: >-
+      A stolen token that lives for 32 days (the Vault default max) gives the attacker a month of access
+      after the workload that held it has been fixed.
+    requirement: >-
+      Vault auth roles set `token_ttl` of 1h or less and `token_max_ttl` of 24h or less for workloads.
+      Cloud session durations for human roles are 1h to 12h. Periodic tokens are used only for long
+      running agents that renew, and are listed in the inventory.
+    verify:
+      - >-
+        `vault read -format=json auth/kubernetes/role/payments | jq '.data | {token_ttl, token_max_ttl}'` shows values within limits.
+      - >-
+        `vault read sys/auth/kubernetes/tune` shows `max_lease_ttl` no higher than 24h.
+      - >-
+        `aws iam get-role --role-name gha-deploy-prod --query Role.MaxSessionDuration` returns 3600.
+    references:
+      - https://developer.hashicorp.com/vault/docs/concepts/tokens
+      - https://developer.hashicorp.com/vault/docs/concepts/lease
+
+  - id: SM-17
+    title: Separate human access to secret values from workload access and require approval for production reads
+    severity: high
+    risk: >-
+      Engineers with standing read on production secrets are the easiest path to those secrets. Laptop
+      malware, a phished SSO session, or a copy paste into a chat tool leaks them.
+    requirement: >-
+      Humans have list and metadata access by default. Reading a production value needs a just in time
+      grant (PIM, Vault control groups, an access broker) with a ticket, and the grant expires within
+      hours. Platform admins manage policy but do not hold standing read on application secrets.
+    verify:
+      - >-
+        `az role assignment list --scope VAULT_ID --query "[?principalType=='User']"` returns no
+        permanent `Key Vault Secrets User` assignments for people.
+      - >-
+        Review the last 30 days of human secret reads (SM-46 query) and match each to a ticket.
+      - >-
+        `vault read sys/policy/control-group-prod` or the equivalent shows an approval requirement on production paths.
+    references:
+      - https://developer.hashicorp.com/vault/docs/enterprise/control-groups
+      - https://learn.microsoft.com/en-us/entra/id-governance/privileged-identity-management/pim-configure

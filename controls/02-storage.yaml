@@ -1,0 +1,194 @@
+domain: storage
+title: Secret stores
+guide: guides/02-secret-stores.md
+controls:
+  - id: SM-05
+    title: Store production secrets only in an approved secret store, never in code, images, or plain config
+    severity: critical
+    risk: >-
+      Secrets in source, container layers, AMIs, Terraform state, or config maps are readable by anyone
+      with read access to those artifacts, and they outlive every rotation because copies are everywhere.
+    requirement: >-
+      Approved stores are listed by name (for example Vault, AWS Secrets Manager, Azure Key Vault, GCP
+      Secret Manager, and SOPS encrypted files for GitOps). Anything else holding a production secret is
+      a finding. Container images and VM images contain no secrets at build or run time.
+    verify:
+      - >-
+        Run gitleaks on your own repos with full history: `gitleaks git --redact --report-path gitleaks.json .`
+        and confirm zero findings outside the allowlist.
+      - >-
+        Scan your own images before push: `trufflehog docker --image registry.example.com/app:1.4.2 --only-verified`
+        returns nothing.
+      - >-
+        `docker history --no-trunc registry.example.com/app:1.4.2` shows no `ARG` or `ENV` holding a credential.
+    references:
+      - https://cwe.mitre.org/data/definitions/798.html
+      - https://docs.docker.com/build/building/secrets/
+
+  - id: SM-06
+    title: Run Vault with auto unseal, integrated storage, TLS, and no long lived root token
+    severity: critical
+    risk: >-
+      A root token left in a CI variable or wiki page is a full compromise of every secret in Vault.
+      Manual unseal with keys held by one person makes Vault a single point of failure and a target.
+    requirement: >-
+      Vault uses auto unseal through a cloud KMS or HSM, Raft integrated storage with at least three
+      nodes, TLS on the listener, and audit devices enabled. The initial root token is revoked after
+      bootstrap. Recovery keys are split with Shamir across at least three named holders.
+    verify:
+      - >-
+        `vault status -format=json | jq '{type: .type, sealed: .sealed, storage: .storage_type}'`
+        shows a KMS or HSM seal type, `sealed` false, and storage `raft`.
+      - >-
+        `vault operator raft list-peers` shows at least three voters.
+      - >-
+        `vault token lookup -accessor ACCESSOR` for every accessor from `vault list auth/token/accessors`
+        shows no token with policy `root`.
+    references:
+      - https://developer.hashicorp.com/vault/docs/concepts/seal
+      - https://developer.hashicorp.com/vault/docs/concepts/tokens
+      - https://developer.hashicorp.com/vault/tutorials/day-one-raft/raft-reference-architecture
+
+  - id: SM-07
+    title: Restrict AWS Secrets Manager secrets with resource policies, a customer managed KMS key, and no public access
+    severity: high
+    risk: >-
+      Identity policies with `secretsmanager:GetSecretValue` on `*` let any role in the account read
+      every secret. A secret encrypted with the default `aws/secretsmanager` key cannot be shared
+      cross account safely and its key policy cannot be tightened.
+    requirement: >-
+      Production secrets use a customer managed KMS key per environment or system. Resource policies deny
+      reads from outside the expected principals and from outside the organization (`aws:PrincipalOrgID`).
+      Block public policy is on.
+    verify:
+      - >-
+        `aws secretsmanager describe-secret --secret-id prod/payments/db --query KmsKeyId` returns a
+        customer managed key ARN, not `alias/aws/secretsmanager` or null.
+      - >-
+        `aws secretsmanager get-resource-policy --secret-id prod/payments/db` returns a policy with an
+        explicit Deny for principals outside the allowed roles.
+      - >-
+        `aws secretsmanager validate-resource-policy --secret-id prod/payments/db --resource-policy file://policy.json --block-public-policy`
+        passes.
+      - >-
+        IAM Access Analyzer `aws accessanalyzer list-findings --analyzer-arn ARN --filter '{"resourceType":{"eq":["AWS::SecretsManager::Secret"]}}'`
+        returns no active findings.
+    references:
+      - https://docs.aws.amazon.com/secretsmanager/latest/userguide/auth-and-access_resource-policies.html
+      - https://docs.aws.amazon.com/secretsmanager/latest/userguide/security-encryption.html
+
+  - id: SM-08
+    title: Run Azure Key Vault in RBAC mode with purge protection, private endpoint, and one vault per app per environment
+    severity: high
+    risk: >-
+      Access policies grant all secrets in a vault to a principal and cannot be scoped to one secret.
+      Without purge protection an attacker or a bad script can delete secrets permanently. Shared vaults
+      across apps mean one compromised identity reads everything.
+    requirement: >-
+      Vaults use `enableRbacAuthorization`, soft delete with purge protection, public network access
+      disabled or restricted to selected networks, and a private endpoint. Apps get `Key Vault Secrets User`
+      on the vault or a single secret, never `Key Vault Administrator`.
+    verify:
+      - >-
+        `az keyvault show --name kv-example-prod --query '{rbac: properties.enableRbacAuthorization, purge: properties.enablePurgeProtection, net: properties.publicNetworkAccess}'`
+        shows rbac true, purge true, net Disabled.
+      - >-
+        `az role assignment list --scope $(az keyvault show -n kv-example-prod --query id -o tsv) -o table`
+        shows only the expected app identities and the platform team.
+    references:
+      - https://learn.microsoft.com/en-us/azure/key-vault/general/rbac-guide
+      - https://learn.microsoft.com/en-us/azure/key-vault/general/soft-delete-overview
+      - https://learn.microsoft.com/en-us/azure/key-vault/secrets/secrets-best-practices
+
+  - id: SM-09
+    title: Grant GCP Secret Manager access per secret, not per project, and pin versions in production
+    severity: high
+    risk: >-
+      `roles/secretmanager.secretAccessor` at project level lets every workload in the project read every
+      secret. Reading `latest` in production means a bad secret version rolls out to every pod at once.
+    requirement: >-
+      Accessor bindings are on the individual secret. No user or group has accessor at project, folder,
+      or org level. Production workloads reference a numbered version or an alias that is promoted by the
+      rotation process.
+    verify:
+      - >-
+        `gcloud projects get-iam-policy example-prod --flatten='bindings[].members' --filter='bindings.role:roles/secretmanager.secretAccessor' --format='value(bindings.members)'`
+        returns nothing.
+      - >-
+        `gcloud secrets get-iam-policy payments-db-password --project example-prod` lists only the payments service account.
+      - >-
+        `gcloud secrets list --project example-prod --format='value(name,replication)'` shows the expected
+        replication policy (user managed when data residency applies).
+    references:
+      - https://cloud.google.com/secret-manager/docs/access-control
+      - https://cloud.google.com/secret-manager/docs/best-practices
+
+  - id: SM-10
+    title: Sync Kubernetes secrets from an external store with External Secrets Operator or the Secrets Store CSI driver
+    severity: high
+    risk: >-
+      Kubernetes Secrets created by hand or committed as base64 manifests are not encrypted, not
+      rotated, and not audited. base64 is encoding, not protection.
+    requirement: >-
+      Production clusters get secrets from the external store through External Secrets Operator or the
+      Secrets Store CSI driver, authenticated with workload identity. No `kind: Secret` manifests with
+      `data` or `stringData` live in Git, except SOPS encrypted files (SM-12).
+    verify:
+      - >-
+        `kubectl get secrets -A -o json | jq -r '.items[] | select(.type=="Opaque") | select(.metadata.ownerReferences == null) | "\(.metadata.namespace)/\(.metadata.name)"'`
+        lists no Opaque secrets that are not owned by an ExternalSecret or a known controller.
+      - >-
+        `kubectl get externalsecrets -A -o wide` shows every ExternalSecret with status `SecretSynced`.
+      - >-
+        `git grep -lE '^kind: Secret' -- '*.yaml' '*.yml'` in your own GitOps repos returns only SOPS files.
+    references:
+      - https://kubernetes.io/docs/concepts/security/secrets-good-practices/
+      - https://external-secrets.io/latest/
+      - https://secrets-store-csi-driver.sigs.k8s.io/
+      - examples/kubernetes/external-secret.yaml
+
+  - id: SM-11
+    title: Encrypt Kubernetes Secrets at rest in etcd with a KMS provider and restrict who can read them
+    severity: high
+    risk: >-
+      Without encryption at rest, an etcd backup or snapshot is a dump of every secret in the cluster.
+      `get`, `list`, or `watch` on secrets in a namespace returns every secret in it.
+    requirement: >-
+      etcd encryption uses a KMS v2 provider (or the managed cluster equivalent: EKS envelope encryption,
+      AKS KMS etcd encryption, GKE application layer secrets encryption). Only controllers and named
+      break glass roles have `list` or `watch` on secrets. Workloads mount only the secrets they need.
+    verify:
+      - >-
+        EKS: `aws eks describe-cluster --name example-prod --query 'cluster.encryptionConfig'` lists `secrets` with a KMS key.
+        AKS: `az aks show -g rg-example -n aks-example-prod --query securityProfile.azureKeyVaultKms.enabled` is true.
+        GKE: `gcloud container clusters describe example-prod --region europe-west1 --format='value(databaseEncryption.state)'` is `ENCRYPTED`.
+      - >-
+        `kubectl auth can-i list secrets --all-namespaces --as=system:serviceaccount:app:default` returns `no`.
+      - >-
+        `kubectl get clusterroles -o json | jq -r '.items[] | select(.rules[]? | (.resources // []) | index("secrets")) | .metadata.name'`
+        lists only expected controllers.
+    references:
+      - https://kubernetes.io/docs/tasks/administer-cluster/kms-provider/
+      - https://kubernetes.io/docs/tasks/administer-cluster/encrypt-data/
+
+  - id: SM-12
+    title: Use SOPS with cloud KMS or age for secrets that must live in Git, with creation rules per environment
+    severity: medium
+    risk: >-
+      GitOps needs secrets next to manifests. Plain files leak through forks, clones, and CI caches. A
+      single PGP key on one laptop is a single point of failure and hard to revoke.
+    requirement: >-
+      `.sops.yaml` creation rules map paths to keys per environment, production keys are cloud KMS keys
+      that only the deploy identity and break glass can decrypt with, and `encrypted_regex` limits
+      encryption to `data` and `stringData` so diffs stay reviewable. A CI check fails on any unencrypted
+      file under a secrets path.
+    verify:
+      - >-
+        `sops filestatus deploy/prod/secrets/payments.enc.yaml` returns `{"encrypted":true}` for every file under secrets paths.
+      - >-
+        `grep -L 'sops:' deploy/*/secrets/*.yaml` returns nothing.
+      - >-
+        Try `sops -d deploy/prod/secrets/payments.enc.yaml` with a developer identity and confirm it fails with a KMS access denied error.
+    references:
+      - https://getsops.io/docs/
+      - examples/sops/.sops.yaml

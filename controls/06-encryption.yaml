@@ -1,0 +1,87 @@
+domain: encryption
+title: Encryption and KMS key hierarchy
+guide: guides/05-encryption-and-key-hierarchy.md
+controls:
+  - id: SM-26
+    title: Use envelope encryption with a documented key hierarchy from KMS or HSM root to data keys
+    severity: high
+    risk: >-
+      Apps that encrypt data with a key read from an env var have no key hierarchy, no rotation path, and
+      no audit trail. Losing that one value means losing all the data or leaking all of it.
+    requirement: >-
+      Root keys live in a cloud KMS or HSM and never leave it. Key encryption keys per system or tenant
+      wrap data encryption keys. Applications use a library that does envelope encryption (Tink, AWS
+      Encryption SDK, Vault transit) instead of raw AES with a static key. The hierarchy is drawn in the
+      system design doc.
+    verify:
+      - Design doc for each tier 1 system shows the key hierarchy and who can use each level.
+      - >-
+        `git grep -nE 'AES\.new|Cipher\.getInstance\("AES|createCipheriv' -- '*.py' '*.java' '*.js' '*.ts'` in your own repos returns
+        only code paths that take the key from a KMS backed library.
+      - >-
+        `vault read transit/keys/payments-pii` shows `exportable: false` and `allow_plaintext_backup: false`.
+    references:
+      - https://docs.aws.amazon.com/kms/latest/developerguide/kms-cryptography.html
+      - https://developers.google.com/tink
+      - https://developer.hashicorp.com/vault/docs/secrets/transit
+
+  - id: SM-27
+    title: Separate KMS key administrators from key users and restrict key policies to named principals
+    severity: high
+    risk: >-
+      A key policy that grants `kms:*` to the account root plus a broad IAM policy lets any admin decrypt
+      everything. Key admins who can also decrypt make separation of duties meaningless.
+    requirement: >-
+      Key policies list administrators (manage, cannot use) and users (encrypt and decrypt, cannot manage)
+      separately. `kms:Decrypt` uses `kms:ViaService` and encryption context conditions where possible.
+      Azure keys use `Key Vault Crypto Officer` versus `Key Vault Crypto User`. GCP uses
+      `roles/cloudkms.admin` versus `roles/cloudkms.cryptoKeyEncrypterDecrypter`, never both on one principal.
+    verify:
+      - >-
+        `aws kms get-key-policy --key-id alias/example-prod-secrets --policy-name default --output text | jq '.Statement[] | {Sid, Principal, Action}'`
+        shows admin and user statements on different principals.
+      - >-
+        `gcloud kms keys get-iam-policy secrets-key --keyring prod --location europe-west1` shows no principal with both admin and encrypter decrypter roles.
+    references:
+      - https://docs.aws.amazon.com/kms/latest/developerguide/key-policies.html
+      - https://cloud.google.com/kms/docs/separation-of-duties
+
+  - id: SM-28
+    title: Enable automatic rotation on customer managed keys and protect them from deletion
+    severity: medium
+    risk: >-
+      Keys that never rotate increase the amount of data under one key version. A scheduled key deletion
+      by a compromised admin destroys every secret and backup encrypted under it.
+    requirement: >-
+      Symmetric KMS keys have automatic rotation enabled (yearly or shorter). Deletion requires the
+      maximum waiting period (30 days on AWS), Key Vault purge protection, or GCP key destroy scheduled
+      duration of 30 days. An alert fires on any scheduled deletion or disable.
+    verify:
+      - >-
+        `aws kms get-key-rotation-status --key-id alias/example-prod-secrets` returns `KeyRotationEnabled: true`.
+      - >-
+        `gcloud kms keys describe secrets-key --keyring prod --location europe-west1 --format='value(rotationPeriod,destroyScheduledDuration)'` shows both set.
+      - >-
+        `az keyvault key rotation-policy show --vault-name kv-example-prod --name payments-kek` shows a rotate action.
+    references:
+      - https://docs.aws.amazon.com/kms/latest/developerguide/rotate-keys.html
+      - https://cloud.google.com/kms/docs/key-rotation
+
+  - id: SM-29
+    title: Use customer managed keys for secret stores that hold tier 1 secrets
+    severity: medium
+    risk: >-
+      Provider managed keys cannot be disabled by you during an incident and their usage cannot be
+      restricted with your own key policy.
+    requirement: >-
+      AWS Secrets Manager, GCP Secret Manager (CMEK), and Vault auto unseal use customer managed keys for
+      tier 1 secrets. Azure Key Vault Premium or Managed HSM is used where FIPS 140 level 3 is required.
+      Key usage is logged (SM-46).
+    verify:
+      - >-
+        `gcloud secrets describe payments-db-password --format='value(replication.automatic.customerManagedEncryption.kmsKeyName)'` is set.
+      - >-
+        `aws secretsmanager list-secrets --query 'SecretList[?KmsKeyId==null].Name'` lists no tier 1 secret.
+    references:
+      - https://cloud.google.com/secret-manager/docs/cmek
+      - https://docs.aws.amazon.com/secretsmanager/latest/userguide/security-encryption.html

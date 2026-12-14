@@ -1,0 +1,77 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  catalog:
+    name: Catalog, tests, and YAML lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Validate control catalog
+        run: python scripts/validate_catalog.py
+      - name: Generated index and README table are current
+        run: python scripts/build_index.py --check
+      - name: Tests
+        run: python -m pytest -q
+      - name: YAML lint
+        run: yamllint --strict -c .yamllint.yml .
+
+  docs:
+    name: Markdown lint, dashes, and links
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: No em or en dashes
+        run: python scripts/check_dashes.py
+      - uses: DavidAnson/markdownlint-cli2-action@3ce8f712b5d8f31acd8e201be6d97e3d2bb23eb7 # v25.1.0
+        with:
+          globs: "**/*.md"
+      - name: Check relative links
+        run: |
+          set -euo pipefail
+          fail=0
+          while IFS= read -r file; do
+            dir=$(dirname "$file")
+            while IFS= read -r link; do
+              target="${link%%#*}"
+              [ -z "$target" ] && continue
+              if [ ! -e "$dir/$target" ]; then
+                echo "Broken link in $file: $link"
+                fail=1
+              fi
+            done < <(grep -oP '\]\(\K(?!https?://|mailto:|#)[^)]+' "$file" || true)
+          done < <(find . -name '*.md' -not -path './node_modules/*' -not -path './.git/*' -not -path './.venv/*')
+          exit $fail
+
+  shell-and-workflows:
+    name: Shellcheck and actionlint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Shellcheck
+        run: shellcheck examples/vault/*.sh
+      - name: actionlint (repo workflows and examples)
+        run: |
+          bash <(curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.12/scripts/download-actionlint.bash) 1.7.12
+          ./actionlint -color .github/workflows/*.yml examples/github-actions/*.yml

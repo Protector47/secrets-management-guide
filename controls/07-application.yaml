@@ -1,0 +1,130 @@
+domain: application
+title: Application handling
+guide: guides/06-application-handling.md
+controls:
+  - id: SM-30
+    title: Never write secrets to logs, traces, metrics, error messages, or crash reports
+    severity: critical
+    risk: >-
+      Logs go to more places than secrets do: SIEM, log vendors, support tickets, developer laptops.
+      A connection string in a stack trace is a leak to every one of them.
+    requirement: >-
+      Logging libraries redact known secret fields (`password`, `token`, `authorization`, `secret`,
+      `api_key`, `cookie`, `set-cookie`) at the formatter level. HTTP client and ORM debug logging is off
+      in production. Error handlers do not echo request headers or config objects. A log scan runs on a
+      sample of production logs weekly.
+    verify:
+      - >-
+        Run your own secret scanner against a day of exported logs:
+        `gitleaks dir --redact --no-banner ./exported-logs/` returns zero findings.
+      - >-
+        Unit test: log a request with an `Authorization` header and assert the output contains `[REDACTED]`.
+      - >-
+        `git grep -nE 'log.*(password|secret|token)' -- '*.py' '*.go' '*.java' '*.ts'` reviewed with no raw value logging.
+    references:
+      - https://cwe.mitre.org/data/definitions/532.html
+      - https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html
+
+  - id: SM-31
+    title: Prefer mounted files or a runtime fetch over environment variables for secrets
+    severity: medium
+    risk: >-
+      Environment variables are inherited by every child process, dumped by crash handlers and debug
+      endpoints, visible in `/proc/PID/environ`, and printed by `docker inspect` and `kubectl describe`
+      when set inline.
+    requirement: >-
+      Secrets reach the app as files on a tmpfs mount with mode 0400 (CSI driver, ESO with volume mounts,
+      Vault Agent templates) or by a fetch from the store at startup using workload identity. Where env
+      vars are unavoidable they come from `secretKeyRef`, never inline values, and the app removes them
+      from its environment after reading.
+    verify:
+      - >-
+        `kubectl get pods -A -o json | jq -r '.items[] | .metadata.name as $p | .spec.containers[].env[]? | select(.value != null) | select(.name | test("PASS|SECRET|TOKEN|KEY")) | "\($p) \(.name)"'`
+        returns nothing.
+      - >-
+        `kubectl exec POD -- stat -c '%a %U' /mnt/secrets/db-password` shows `400` and the app user.
+      - >-
+        `aws ecs describe-task-definition --task-definition payments --query 'taskDefinition.containerDefinitions[].environment'` contains no credential values; secrets appear under `secrets` with `valueFrom`.
+    references:
+      - https://kubernetes.io/docs/concepts/security/secrets-good-practices/
+      - https://developer.hashicorp.com/vault/docs/agent-and-proxy/agent/template
+
+  - id: SM-32
+    title: Keep secrets out of config files committed with the app and out of client side bundles
+    severity: critical
+    risk: >-
+      `appsettings.Production.json`, `application-prod.yml`, `.env` files, and frontend build variables
+      end up in the repo or the public JavaScript bundle. Anything shipped to a browser or mobile app is
+      public.
+    requirement: >-
+      Committed config holds references (secret names, ARNs, Key Vault URIs), not values. Frontend and
+      mobile builds contain only publishable keys designed to be public. `.env*` files are gitignored
+      and blocked by the pre-commit hook.
+    verify:
+      - >-
+        `git ls-files | grep -E '(^|/)\.env($|\.)' | grep -v '\.example$'` returns nothing.
+      - >-
+        Build the frontend and scan the output: `gitleaks dir --redact ./dist` returns zero findings.
+      - Review `NEXT_PUBLIC_`, `VITE_`, and `REACT_APP_` variables and confirm each is meant to be public.
+    references:
+      - https://12factor.net/config
+      - https://cwe.mitre.org/data/definitions/798.html
+
+  - id: SM-33
+    title: Limit how long secrets sit in process memory and never serialize them
+    severity: medium
+    risk: >-
+      Secrets in heap dumps, core files, and serialized session or cache objects leak through debugging
+      artifacts and shared caches.
+    requirement: >-
+      Secret values are wrapped in a type that redacts `toString` and serialization (for example
+      `SecretStr` in pydantic, a `Secret` wrapper in Go and Java). Core dumps are disabled in production
+      containers. Heap dumps from production are treated as tier 1 data. Secrets are not put into
+      Redis, session stores, or job queues.
+    verify:
+      - >-
+        `kubectl exec POD -- sh -c 'ulimit -c'` returns 0 and `cat /proc/sys/kernel/core_pattern` on nodes is reviewed.
+      - Unit test asserts `repr(settings)` and JSON serialization of the config object contain no secret values.
+      - >-
+        `git grep -nE '(redis|cache)\.(set|put).*(token|secret|password)'` in your own repos returns nothing unexpected.
+    references:
+      - https://cwe.mitre.org/data/definitions/316.html
+      - https://docs.pydantic.dev/latest/api/types/#pydantic.types.SecretStr
+
+  - id: SM-34
+    title: Reload secrets without a restart and fail closed when the store is unavailable
+    severity: medium
+    risk: >-
+      Apps that read secrets only at startup force a full redeploy for every rotation, which pushes teams
+      to rotate less. Apps that fall back to a hard coded default when the store is down ship a backdoor.
+    requirement: >-
+      Apps watch the mounted file or re-fetch on a timer and on authentication failure. There are no
+      default credential values in code. If the store cannot be reached at startup the app exits with a
+      clear error; running instances keep their cached value until it expires.
+    verify:
+      - Rotate a staging secret and confirm the app picks it up without a restart, with logs showing the reload.
+      - >-
+        `git grep -nE '(getenv|environ\.get|process\.env)' | grep -iE 'password|secret|token' | grep -E ',\s*"'` returns no call with a default value.
+      - Block egress to the store in staging and confirm a new pod fails readiness instead of starting.
+    references:
+      - https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html
+      - https://cwe.mitre.org/data/definitions/1188.html
+
+  - id: SM-35
+    title: Do not pass secrets in URLs, query strings, or command line arguments
+    severity: high
+    risk: >-
+      URLs end up in proxy logs, browser history, referrer headers, and load balancer access logs. Command
+      line arguments are visible to every user on the host through `ps` and in shell history.
+    requirement: >-
+      Tokens are sent in headers or request bodies. CLIs read secrets from files, stdin, or the store, not
+      from flags. Webhook verification uses HMAC signatures, not a secret in the URL path.
+    verify:
+      - >-
+        Search access logs for token shaped query parameters:
+        `grep -E '[?&](token|key|secret|password|sig)=' access.log | head` returns nothing from production.
+      - >-
+        `ps -eo args | grep -E -- '--(password|token|secret)='` on a sample host returns nothing.
+    references:
+      - https://cwe.mitre.org/data/definitions/598.html
+      - https://cheatsheetseries.owasp.org/cheatsheets/REST_Security_Cheat_Sheet.html

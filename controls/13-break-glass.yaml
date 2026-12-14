@@ -1,0 +1,42 @@
+domain: break-glass
+title: Break glass
+guide: guides/10-monitoring-incident-response-break-glass.md
+controls:
+  - id: SM-52
+    title: Keep break glass access to secret stores sealed, split, tested, and alarmed
+    severity: high
+    risk: >-
+      When SSO or the identity provider is down, teams without a tested break glass path improvise and
+      create a permanent backdoor. Break glass credentials that are never tested do not work when needed.
+    requirement: >-
+      Break glass covers: Vault recovery keys and root token generation, a cloud break glass user per
+      provider with hardware MFA, and KMS key admin. Credentials are split between at least two holders or
+      stored in a physical safe. Any use triggers a page to the security on call. Access is tested twice a
+      year and credentials are rotated after each use or test.
+    verify:
+      - >-
+        `vault operator generate-root -status` shows no generation in progress outside a scheduled test.
+      - Test records for the last two break glass drills, with rotation afterwards.
+      - >-
+        The SIEM has an alert on sign in of each break glass account and on `vault operator generate-root`
+        events in the audit log (`sys/generate-root`).
+    references:
+      - https://developer.hashicorp.com/vault/docs/commands/operator/generate-root
+      - https://learn.microsoft.com/en-us/entra/identity/role-based-access-control/security-emergency-access
+      - https://docs.aws.amazon.com/whitepapers/latest/organizing-your-aws-environment/break-glass-access.html
+
+  - id: SM-53
+    title: Track every exception to these controls with an owner, compensating control, and expiry
+    severity: medium
+    risk: >-
+      Undocumented exceptions become the default. A static key granted "for two weeks" is still there two
+      years later.
+    requirement: >-
+      Exceptions (static keys, manual rotation, broad policies) use the exception request template, have a
+      named owner, a compensating control, and expire in 180 days or less. Expired exceptions are
+      reported to the owner's manager.
+    verify:
+      - Every static key found by SM-13 maps to an approved, unexpired exception.
+      - The exception register has no entries past expiry.
+    references:
+      - templates/exception-request.md
